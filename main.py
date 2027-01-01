@@ -211,9 +211,10 @@ def format_time(ms):
 # ブラウザ版の表示・イベント管理
 def browser_main():
     import asyncio
-    from js import document, window, fetch, performance
+    from js import document, window, fetch, performance, Object
     from pyodide.ffi import create_proxy
     from urllib.parse import quote
+    from types import SimpleNamespace
 
     def el(id):
         return document.getElementById(id)
@@ -248,10 +249,23 @@ def browser_main():
     slot_y = 0
     slots = []
 
-    def bind(element, event, callback):
+    # スマホではTouchEventが利用できる場合、タッチを専用処理する。
+    # それ以外の環境では従来通りPointerEventを使う。
+    try:
+        native_touch = (int(window.navigator.maxTouchPoints or 0) > 0
+                        and hasattr(window, "ontouchstart"))
+    except Exception:
+        native_touch = False
+
+    def bind(element, event, callback, nonpassive=False):
         proxy = create_proxy(callback)
         proxies.append(proxy)
-        element.addEventListener(event, proxy)
+        if nonpassive:
+            options = Object.new()
+            options.passive = False
+            element.addEventListener(event, proxy, options)
+        else:
+            element.addEventListener(event, proxy)
 
     def message(value):
         el("message").textContent = value
@@ -605,7 +619,10 @@ def browser_main():
 
     def down(e):
         nonlocal selected,anchor,pointer,preview
-        if game is None or game.over or loading or animation is not None or pointer is not None or e.button!=0:
+        if game is None or game.over or loading or animation is not None or pointer is not None:
+            return
+        # マウスの左ボタンだけを限定する。タッチのbutton値には依存しない。
+        if getattr(e,"pointerType","mouse") == "mouse" and e.button != 0:
             return
         e.preventDefault()
         area,x,y=xy(e)
@@ -622,7 +639,13 @@ def browser_main():
         # 操作を開始したcanvasでドラッグを捕捉し、ボタンの上を
         # 通って盤面へ移動してもpointerupを受信できるようにする。
         surface = rack if area == "rack" else canvas
-        surface.setPointerCapture(e.pointerId)
+        # TouchEventにはpointerIdのキャプチャ機能がないため不要。
+        # PointerEventのキャプチャが失敗してもwindow側で追跡を続ける。
+        if not getattr(e,"native_touch",False):
+            try:
+                surface.setPointerCapture(e.pointerId)
+            except Exception:
+                pass
         render()
 
     def move(e):
@@ -660,6 +683,81 @@ def browser_main():
         if pointer is not None and pointer[0]==e.pointerId:
             pointer=preview=None
             render()
+
+    # =========================
+    # スマホのタッチ専用イベント
+    # =========================
+    def release_input(e=None):
+        """タッチキャンセル・画面回転などで入力が残らないようにする。"""
+        nonlocal pointer,preview
+        if pointer is not None or preview is not None:
+            pointer=preview=None
+            render()
+
+    def visibility_changed(e):
+        if document.hidden:
+            release_input()
+
+    def accept_pointer(e):
+        # 同じタッチをPointerEventとTouchEventで二重処理しない。
+        return not (native_touch and getattr(e,"pointerType","mouse") == "touch")
+
+    def pointer_down(e):
+        if accept_pointer(e):
+            down(e)
+
+    def pointer_move(e):
+        if accept_pointer(e):
+            move(e)
+
+    def pointer_up(e):
+        if accept_pointer(e):
+            up(e)
+
+    def pointer_cancel(e):
+        if accept_pointer(e):
+            cancel(e)
+
+    def touch_as_pointer(touch):
+        # 共通の配置・プレビュー処理をそのまま利用する。
+        # タッチ識別子はマウスのpointerIdとは別形式にする。
+        return SimpleNamespace(
+            pointerId=("touch", int(touch.identifier)),
+            clientX=touch.clientX, clientY=touch.clientY,
+            pointerType="touch", button=0, native_touch=True,
+            preventDefault=lambda: None
+        )
+
+    def touch_start(e):
+        if not native_touch:
+            return
+        if e.cancelable:
+            e.preventDefault()
+        # 前回のタッチ終了を受信できなかった場合も次の１本指で復帰。
+        if int(e.touches.length) == 1 and pointer is not None:
+            release_input()
+        if pointer is None and e.changedTouches.length:
+            down(touch_as_pointer(e.changedTouches.item(0)))
+
+    def route_touch(e, callback):
+        if not native_touch or pointer is None:
+            return
+        if e.cancelable:
+            e.preventDefault()
+        for i in range(int(e.changedTouches.length)):
+            ev = touch_as_pointer(e.changedTouches.item(i))
+            if pointer is not None and ev.pointerId == pointer[0]:
+                callback(ev)
+                break
+
+    def touch_move(e):
+        route_touch(e, move)
+
+    def touch_end(e):
+        route_touch(e, up)
+
+    def touch_cancel(e):
+        route_touch(e, cancel)
 
     def transform(rotate):
         nonlocal anchor
@@ -708,12 +806,24 @@ def browser_main():
 
     # 盤面・候補の両方でタップとドラッグを受け付ける
     for surface in (canvas,rack):
-        bind(surface,"pointerdown",down)
-        bind(surface,"pointermove",move)
-        bind(surface,"pointerup",up)
-        bind(surface,"pointercancel",cancel)
-        bind(surface,"lostpointercapture",cancel)
+        bind(surface,"pointerdown",pointer_down)
+        bind(surface,"lostpointercapture",pointer_cancel)
         bind(surface,"contextmenu",lambda e:e.preventDefault())
+        if native_touch:
+            # スクロールや互換マウスイベントを発生させず直接処理する。
+            bind(surface,"touchstart",touch_start,nonpassive=True)
+            bind(surface,"touchmove",touch_move,nonpassive=True)
+            bind(surface,"touchend",touch_end,nonpassive=True)
+            bind(surface,"touchcancel",touch_cancel,nonpassive=True)
+
+    # PointerEventの終了はwindowで受け取る。canvas外で指・マウスを
+    # 離した場合も入力が残らないようにする。
+    bind(window,"pointermove",pointer_move)
+    bind(window,"pointerup",pointer_up)
+    bind(window,"pointercancel",pointer_cancel)
+    bind(window,"blur",release_input)
+    bind(window,"orientationchange",release_input)
+    bind(document,"visibilitychange",visibility_changed)
     bind(el("rotate"),"click",lambda e:transform(True))
     bind(el("flip"),"click",lambda e:transform(False))
     bind(el("next-block"),"click",next_blocks)
