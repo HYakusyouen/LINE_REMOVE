@@ -10,6 +10,23 @@ BLOCK_COLORS = [
 ]
 HAND_COUNT = 4
 
+# ライン消去アニメーションの速度（ミリ秒）
+# パソコン版と同じ設定
+PLACE_HOLD_MS = 400
+LINE_FLASH_MS = 600
+LINE_GAP_MS = 200
+LINE_MOVE_MS = 450
+LINE_SETTLE_MS = 250
+
+
+def finish_steps(steps):
+    """表示なしで処理を最後まで進める（従来の同期API・単体テスト用）。"""
+    while True:
+        try:
+            next(steps)
+        except StopIteration as result:
+            return result.value
+
 
 def occupied(cells):
     """ブロックの実際に埋まっている部分を返す。"""
@@ -82,14 +99,17 @@ class Game:
                 return False
         return True
 
+    def shifted_position(self, x, y, rows, cols):
+        """移動演出と実際の盤面更新で共通の移動先を使用する。"""
+        return x - sum(c < x for c in cols), y + sum(r > y for r in rows)
+
     def shift(self, rows, cols):
         """消えた行より上を下へ、消えた列より右を左へ。空白は維持。"""
         new = [[None] * self.cols for _ in range(self.rows)]
         for y in range(self.rows):
             for x in range(self.cols):
                 if self.board[y][x] is not None:
-                    ny = y + sum(r > y for r in rows)
-                    nx = x - sum(c < x for c in cols)
+                    nx, ny = self.shifted_position(x, y, rows, cols)
                     new[ny][nx] = self.board[y][x]
         self.board = new
         first = next((y for y, row in enumerate(new)
@@ -100,7 +120,8 @@ class Game:
         self.inactive_right = min(self.inactive_right + len(cols), max(0, self.cols-3),
                                   self.cols-1-last)
 
-    def remove_lines(self):
+    def remove_line_steps(self, placed=()):
+        """盤面の各段階を返すジェネレーター。yield 中に描画を続ける。"""
         total = chains = 0
         while True:
             ac = self.cols - self.inactive_right
@@ -111,26 +132,62 @@ class Game:
                            for y in range(self.inactive_top, self.rows))]
             if not rows and not cols:
                 break
+
             remove = {(x,y) for y in rows for x in range(ac)}
             remove |= {(x,y) for x in cols for y in range(self.inactive_top,self.rows)}
+
+            # ① 今置いたブロックを黄色枠で表示
+            if chains == 0 and placed:
+                yield ("placed", PLACE_HOLD_MS, placed)
+
+            chains += 1
+
+            # ② 完成した縦・横ラインを点滅
+            yield ("flash", LINE_FLASH_MS, remove)
+
+            # ③ 消去されたセルを空白にする
             for x,y in remove:
                 self.board[y][x] = None
             total += len(remove)
-            chains += 1
+            self.score += len(remove)
+            yield ("gap", LINE_GAP_MS, None)
+
+            # ④ 残ったピースを下・左に移動するための座標
+            moves = []
+            for y,row in enumerate(self.board):
+                for x,p in enumerate(row):
+                    if p is not None:
+                        nx,ny = self.shifted_position(x, y, rows, cols)
+                        moves.append((x,y,nx,ny,p))
+            if any(x != nx or y != ny for x,y,nx,ny,p in moves):
+                yield ("move", LINE_MOVE_MS, moves)
+
+            # ⑤ 盤面と封鎖範囲を確定し、次の連鎖へ
             self.shift(rows, cols)
-        self.score += total
+            yield ("settle", LINE_SETTLE_MS, None)
+
         if total and all(p is None for row in self.board for p in row):
             self.clear = self.over = True
         return total, chains
 
-    def place(self, index, gx, gy):
+    def remove_lines(self):
+        """従来通り、演出なしで消去処理を完了させる。"""
+        return finish_steps(self.remove_line_steps())
+
+    def place_steps(self, index, gx, gy):
+        """配置した直後から連鎖終了までを段階的に進める。"""
         if self.over or not self.can_place(self.hand[index], gx, gy):
             return None
         block = self.hand[index]
-        for x,y in occupied(block["cells"]):
-            self.board[gy+y][gx+x] = block["color"]
+        placed = [(gx+x,gy+y) for x,y in occupied(block["cells"])]
+        for x,y in placed:
+            self.board[y][x] = block["color"]
         self.hand[index] = self.next_block()
-        return self.remove_lines()
+        return (yield from self.remove_line_steps(placed))
+
+    def place(self, index, gx, gy):
+        """従来の同期配置API（表示なし）。"""
+        return finish_steps(self.place_steps(index,gx,gy))
 
     def transform(self, index, rotate):
         block = self.hand[index]
@@ -177,6 +234,11 @@ def browser_main():
     pause_start = None
     best = None
     loading = False
+    # アニメーション進行管理
+    animation = None
+    animation_phase = None
+    phase_started = 0
+    animation_chain = 0
     bx = by = step = size = 0
     slot_y = 0
     slots = []
@@ -232,6 +294,8 @@ def browser_main():
         if canvas.height != height:
             canvas.height = height
         rect(0,0,600,height,"#303030")
+        phase, duration, effect = animation_phase or (None, 0, None)
+        elapsed = max(0, float(performance.now()) - phase_started)
         for y,row in enumerate(game.board):
             for x,p in enumerate(row):
                 px,py = bx+x*step,by+y*step
@@ -241,8 +305,29 @@ def browser_main():
                     ctx.strokeStyle = rgb(game.grid_color)
                     ctx.lineWidth = min(size/4,game.grid_width)
                     ctx.strokeRect(px,py,size,size)
-                if p is not None:
+                if p is not None and phase != "move":
                     block_cell(px,py,size,p)
+
+        if phase == "move":
+            # 滑らかに加速・減速しながら移動先へ描画
+            t = min(1.0,elapsed/max(1,duration))
+            t = t*t*(3-2*t)
+            for x,y,nx,ny,color in effect:
+                px = bx+(x+(nx-x)*t)*step
+                py = by+(y+(ny-y)*t)*step
+                block_cell(px,py,size,color)
+        elif phase in ("placed","flash"):
+            for x,y in effect:
+                px,py = bx+x*step,by+y*step
+                if phase=="flash":
+                    ctx.globalAlpha = .7 if int(elapsed//120)%2==0 else .18
+                    rect(px,py,size,size,"#ffffff")
+                    ctx.globalAlpha = 1
+                ctx.strokeStyle = "#ffeb00"
+                ctx.lineWidth = min(4,size/3)
+                inset = ctx.lineWidth/2
+                ctx.strokeRect(px+inset,py+inset,size-2*inset,size-2*inset)
+
         # 選んだブロックの配置プレビュー
         if preview is not None and selected is not None:
             gx,gy = preview
@@ -279,11 +364,13 @@ def browser_main():
         el("score").textContent = str(game.score)
         el("best").textContent = format_time(best)
         el("problem-name").textContent = filename.removesuffix(".json")
-        el("rotate").disabled = game.over or selected is None or not game.rotate or loading
-        el("flip").disabled = game.over or selected is None or not game.flip or loading
-        el("next-block").disabled = game.over or loading
+        busy = loading or animation is not None
+        el("rotate").disabled = game.over or selected is None or not game.rotate or busy
+        el("flip").disabled = game.over or selected is None or not game.flip or busy
+        el("next-block").disabled = game.over or busy
         for id in ("problems","conditions","replay"):
-            el(id).disabled = loading
+            el(id).disabled = busy
+        el("guide").disabled = animation is not None
 
     def clock():
         now = pause_start if pause_start is not None else float(performance.now())
@@ -292,7 +379,7 @@ def browser_main():
     def tick():
         if game is None:
             return
-        if game.over:
+        if game.over or animation is not None:
             return
         remaining = max(0, game.limit-math.floor(clock()/1000))
         el("time").textContent = f"{remaining//60:02d}:{remaining%60:02d}"
@@ -303,6 +390,8 @@ def browser_main():
 
     def open_dialog(id):
         nonlocal pause_start,pointer,preview
+        if animation is not None:
+            return
         if pause_start is None:
             pause_start = float(performance.now())
         pointer = preview = None
@@ -340,6 +429,79 @@ def browser_main():
         render()
         open_dialog("result-dialog")
 
+    def complete_placement(result):
+        """演出終了（またはライン未完成）の結果を表示する。"""
+        if result is not None:
+            count,chains=result
+            if count:
+                message(f"{chains}連鎖！ {count}ピース消去！" if chains>=2 else f"{count}ピース消去！")
+            else:
+                message("ブロックを配置しました")
+        if game.clear:
+            finish(True)
+        else:
+            tick()
+            render()
+
+    def phase_message():
+        nonlocal animation_chain
+        if animation_phase[0] == "flash":
+            animation_chain += 1
+            message("ライン完成！" if animation_chain == 1 else f"{animation_chain}連鎖！")
+
+    def animate_frame(timestamp):
+        """ブラウザの再描画周期で次の段階へ進む（入力をブロックしない）。"""
+        nonlocal animation,animation_phase,phase_started,start,pause_start
+        if animation is None:
+            return
+
+        now = float(performance.now())
+        if now-phase_started >= animation_phase[1]:
+            try:
+                animation_phase = next(animation)
+                phase_started = float(performance.now())
+                phase_message()
+            except StopIteration as result:
+                # 演出時間を制限時間・自己ベストから除外
+                if start is not None and pause_start is not None:
+                    start += float(performance.now())-pause_start
+                pause_start = None
+                animation = animation_phase = None
+                complete_placement(result.value)
+                return
+
+        render()
+        window.requestAnimationFrame(animation_proxy)
+
+    animation_proxy = create_proxy(animate_frame)
+    proxies.append(animation_proxy)
+
+    def begin_placement(index,gx,gy):
+        nonlocal start,pause_start,animation,animation_phase,phase_started,animation_chain
+        if animation is not None or loading or game.over:
+            return
+        now = float(performance.now())
+        if start is None:
+            start = now
+        # ラインが完成しないときは即座に処理が終了する
+        steps = game.place_steps(index,gx,gy)
+        try:
+            first = next(steps)
+        except StopIteration as result:
+            complete_placement(result.value)
+            return
+
+        # 配置直後から描画・入力制御を開始し、時計を一時停止
+        pause_start = now
+        animation = steps
+        animation_phase = first
+        phase_started = float(performance.now())
+        animation_chain = 0
+        message("ブロックを配置しました")
+        phase_message()
+        render()
+        window.requestAnimationFrame(animation_proxy)
+
     def reset(new_data, name, conditions=None):
         nonlocal game,data,filename,start,pause_start,best,selected,pointer,preview
         new_game=Game(new_data,library,conditions)
@@ -358,6 +520,8 @@ def browser_main():
 
     async def load_problem(name):
         nonlocal loading
+        if animation is not None:
+            return
         loading=True
         render()
         el("problem-ok").disabled=True
@@ -415,7 +579,7 @@ def browser_main():
 
     def down(e):
         nonlocal selected,anchor,pointer,preview
-        if game is None or game.over or loading or pointer is not None or e.button!=0:
+        if game is None or game.over or loading or animation is not None or pointer is not None or e.button!=0:
             return
         e.preventDefault()
         x,y=xy(e)
@@ -443,7 +607,7 @@ def browser_main():
         render()
 
     def up(e):
-        nonlocal pointer,preview,selected,start
+        nonlocal pointer,preview,selected
         if pointer is None or pointer[0]!=e.pointerId:
             return
         e.preventDefault()
@@ -453,19 +617,9 @@ def browser_main():
         if cell is not None and selected is not None and not game.over:
             gx,gy=cell[0]-anchor[0],cell[1]-anchor[1]
             if game.can_place(game.hand[selected],gx,gy):
-                # 初回配置がそのままクリアになる場合にも正しい開始時刻を確保。
-                if start is None:
-                    start=float(performance.now())
-                result=game.place(selected,gx,gy)
+                index=selected
                 selected=None
-                if result:
-                    count,chains=result
-                    if count:
-                        message(f"{chains}連鎖！ {count}ピース消去！" if chains>=2 else f"{count}ピース消去！")
-                    else:
-                        message("ブロックを配置しました")
-                if game.clear:
-                    finish(True)
+                begin_placement(index,gx,gy)
             else:
                 message("ここには配置できません")
         elif selected is not None:
@@ -480,32 +634,38 @@ def browser_main():
 
     def transform(rotate):
         nonlocal anchor
-        if game is not None and selected is not None and game.transform(selected,rotate):
+        if (game is not None and not game.over and not loading
+                and animation is None and selected is not None
+                and game.transform(selected,rotate)):
             anchor=occupied(game.hand[selected]["cells"])[0]
             render()
 
     def next_blocks(e):
         nonlocal selected,preview
-        if game and not game.over:
+        if game and not game.over and not loading and animation is None:
             game.fill_hand()
             selected=preview=None
             message("次のブロック候補を表示しました")
             render()
 
     def replay(e=None):
-        if game is None:
+        if game is None or loading or animation is not None:
             return
         if el("result-dialog").open:
             close_dialog("result-dialog")
         reset(data,filename,(game.rotate,game.flip,game.limit))
 
     def conditions(e):
+        if game is None or loading or animation is not None:
+            return
         el("rotate-setting").checked=game.rotate
         el("flip-setting").checked=game.flip
         el("limit-setting").value=str(game.limit)
         open_dialog("condition-dialog")
 
     def apply_conditions(e):
+        if game is None or loading or animation is not None:
+            return
         try:
             limit=int(str(el("limit-setting").value))
             if limit<30:
@@ -551,3 +711,4 @@ def browser_main():
 
 if __name__ == "__main__" or __import__("sys").platform == "emscripten":
     browser_main()
+
