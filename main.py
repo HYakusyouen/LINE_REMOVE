@@ -218,8 +218,13 @@ def browser_main():
     def el(id):
         return document.getElementById(id)
 
+    # 盤面とブロック置き場を別々のcanvasに描く。
+    # その間には通常のHTMLボタン（次の候補）を配置できる。
     canvas = el("board")
-    ctx = canvas.getContext("2d")
+    rack = el("rack")
+    board_ctx = canvas.getContext("2d")
+    rack_ctx = rack.getContext("2d")
+    ctx = board_ctx
     proxies = []
     game = None
     library = None
@@ -281,18 +286,27 @@ def browser_main():
             return None
 
     def render():
-        nonlocal bx,by,step,size,slot_y,slots
+        nonlocal bx,by,step,size,slot_y,slots,ctx
         if game is None:
             return
-        # 盤面が画面幅いっぱいになるように自動計算（縦長盤面は高さも制限）。
+        # 両canvasの論理幅は600。横向きでは合計の高さを基に
+        # 同じ倍率で縮小するため、盤面と候補の幅がそろう。
         step = min(580/game.cols, 650/game.rows)
         size = step/(1+game.space_ratio)
         bx = (600-step*game.cols)/2
         by = 5
-        slot_y = by+step*game.rows+18
-        height = math.ceil(slot_y+126)
+        height = math.ceil(by+step*game.rows+2)
+        slot_y = 18
+        rack_height = slot_y+126
         if canvas.height != height:
             canvas.height = height
+        if rack.height != rack_height:
+            rack.height = rack_height
+        el("board-stack").style.setProperty(
+            "--canvas-ratio", str(600/(height+rack_height))
+        )
+
+        ctx = board_ctx
         rect(0,0,600,height,"#303030")
         phase, duration, effect = animation_phase or (None, 0, None)
         elapsed = max(0, float(performance.now()) - phase_started)
@@ -342,6 +356,9 @@ def browser_main():
                     ctx.lineWidth = 2
                     ctx.strokeRect(px,py,size,size)
             ctx.globalAlpha = 1
+        # 下側の候補canvasを描画
+        ctx = rack_ctx
+        rect(0,0,600,rack_height,"#303030")
         ctx.font = "17px sans-serif"
         ctx.fillStyle = "#fff"
         ctx.fillText("ブロック置き場", 8, slot_y+1)
@@ -361,13 +378,14 @@ def browser_main():
             for cx,cy in occupied(cells):
                 block_cell(ox+cx*s,oy+cy*s,s,block["color"])
             slots.append((x,y,ox,oy,s))
+        ctx = board_ctx
         el("score").textContent = str(game.score)
         el("best").textContent = format_time(best)
         el("problem-name").textContent = filename.removesuffix(".json")
         busy = loading or animation is not None
         el("rotate").disabled = game.over or selected is None or not game.rotate or busy
         el("flip").disabled = game.over or selected is None or not game.flip or busy
-        el("next-block").disabled = game.over or busy
+        el("next-block").disabled = game.over or busy or pointer is not None
         for id in ("problems","conditions","replay"):
             el(id).disabled = busy
         el("guide").disabled = animation is not None
@@ -559,9 +577,17 @@ def browser_main():
             message(f"読み込みエラー：{err}")
 
     def xy(e):
-        r=canvas.getBoundingClientRect()
-        return ((e.clientX-r.left)*600/r.width,
-                (e.clientY-r.top)*canvas.height/r.height)
+        """現在のポインター位置を、重なっているcanvasの論理座標に変換。
+        候補canvasでつかんだ後も盤面上の座標を正しく取得する。"""
+        for area,surface in (("board",canvas),("rack",rack)):
+            r=surface.getBoundingClientRect()
+            if (r.width > 0 and r.height > 0
+                    and r.left <= e.clientX < r.left+r.width
+                    and r.top <= e.clientY < r.top+r.height):
+                return (area,
+                        (e.clientX-r.left)*surface.width/r.width,
+                        (e.clientY-r.top)*surface.height/r.height)
+        return None,-1,-1
 
     def cell_at(x,y):
         gx,gy=math.floor((x-bx)/step),math.floor((y-by)/step)
@@ -582,18 +608,21 @@ def browser_main():
         if game is None or game.over or loading or animation is not None or pointer is not None or e.button!=0:
             return
         e.preventDefault()
-        x,y=xy(e)
-        hit=pick(x,y)
+        area,x,y=xy(e)
+        hit=pick(x,y) if area == "rack" else None
         if hit:
             selected,anchor=hit
             pointer=(e.pointerId,x,y,True)
-        elif selected is not None and cell_at(x,y) is not None:
+        elif area == "board" and selected is not None and cell_at(x,y) is not None:
             pointer=(e.pointerId,x,y,False)
             gx,gy=cell_at(x,y)
             preview=(gx-anchor[0],gy-anchor[1])
         else:
             return
-        canvas.setPointerCapture(e.pointerId)
+        # 操作を開始したcanvasでドラッグを捕捉し、ボタンの上を
+        # 通って盤面へ移動してもpointerupを受信できるようにする。
+        surface = rack if area == "rack" else canvas
+        surface.setPointerCapture(e.pointerId)
         render()
 
     def move(e):
@@ -601,8 +630,8 @@ def browser_main():
         if pointer is None or pointer[0]!=e.pointerId:
             return
         e.preventDefault()
-        x,y=xy(e)
-        cell=cell_at(x,y)
+        area,x,y=xy(e)
+        cell=cell_at(x,y) if area == "board" else None
         preview=(cell[0]-anchor[0],cell[1]-anchor[1]) if cell else None
         render()
 
@@ -611,8 +640,8 @@ def browser_main():
         if pointer is None or pointer[0]!=e.pointerId:
             return
         e.preventDefault()
-        x,y=xy(e)
-        cell=cell_at(x,y)
+        area,x,y=xy(e)
+        cell=cell_at(x,y) if area == "board" else None
         pointer=preview=None
         if cell is not None and selected is not None and not game.over:
             gx,gy=cell[0]-anchor[0],cell[1]-anchor[1]
@@ -642,7 +671,7 @@ def browser_main():
 
     def next_blocks(e):
         nonlocal selected,preview
-        if game and not game.over and not loading and animation is None:
+        if game and not game.over and not loading and animation is None and pointer is None:
             game.fill_hand()
             selected=preview=None
             message("次のブロック候補を表示しました")
@@ -677,12 +706,14 @@ def browser_main():
         close_dialog("condition-dialog")
         reset(data,filename,chosen)
 
-    bind(canvas,"pointerdown",down)
-    bind(canvas,"pointermove",move)
-    bind(canvas,"pointerup",up)
-    bind(canvas,"pointercancel",cancel)
-    bind(canvas,"lostpointercapture",cancel)
-    bind(canvas,"contextmenu",lambda e:e.preventDefault())
+    # 盤面・候補の両方でタップとドラッグを受け付ける
+    for surface in (canvas,rack):
+        bind(surface,"pointerdown",down)
+        bind(surface,"pointermove",move)
+        bind(surface,"pointerup",up)
+        bind(surface,"pointercancel",cancel)
+        bind(surface,"lostpointercapture",cancel)
+        bind(surface,"contextmenu",lambda e:e.preventDefault())
     bind(el("rotate"),"click",lambda e:transform(True))
     bind(el("flip"),"click",lambda e:transform(False))
     bind(el("next-block"),"click",next_blocks)
@@ -711,4 +742,3 @@ def browser_main():
 
 if __name__ == "__main__" or __import__("sys").platform == "emscripten":
     browser_main()
-

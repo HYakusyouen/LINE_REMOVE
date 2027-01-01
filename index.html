@@ -8,7 +8,23 @@
 <style>
 * {box-sizing:border-box}
 body {margin:0;background:#303030;color:#fff;font-family:Meiryo,"Hiragino Sans",sans-serif}
-main {max-width:600px;margin:auto;padding:10px 12px 18px}
+
+/* スマホ縦向き：上から情報、盤面、操作ボタン */
+main {
+    max-width:600px;
+    margin:auto;
+    padding:10px max(12px, env(safe-area-inset-right))
+            max(18px, env(safe-area-inset-bottom))
+            max(12px, env(safe-area-inset-left));
+    padding-top:max(10px, env(safe-area-inset-top));
+    display:grid;
+    grid-template-columns:minmax(0,1fr);
+    grid-template-areas:"info" "board" "buttons";
+}
+.game-info {grid-area:info;min-width:0}
+.board-panel {grid-area:board;min-width:0}
+.buttons {grid-area:buttons}
+
 h1 {font-size:21px;margin:0 0 6px;text-align:center;letter-spacing:.03em}
 .status {display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px;text-align:center}
 .status div {background:#414141;border-radius:8px;padding:5px 2px;min-width:0}
@@ -16,12 +32,45 @@ h1 {font-size:21px;margin:0 0 6px;text-align:center;letter-spacing:.03em}
 .status strong {font-size:20px;font-variant-numeric:tabular-nums}
 #best {color:#ffdc50}
 #problem-name {font-size:14px;overflow-wrap:anywhere;margin:7px 0 3px;text-align:center}
-#board {display:block;width:100%;height:auto;touch-action:none;user-select:none;-webkit-user-select:none}
+/* 盤面と候補ブロックは同じ幅・倍率で表示する */
+#board-stack {
+    --canvas-ratio:.82;
+    width:90%; /* スマホ縦向きの盤面・候補ブロックの大きさ */
+    max-width:540px;
+    margin:0 auto;
+}
+#board, #rack {
+    display:block;
+    width:100%;
+    height:auto;
+    touch-action:none;
+    user-select:none;
+    -webkit-user-select:none;
+}
+/* 盤面とブロック置き場の間：回転・次の候補・反転 */
+.block-controls {
+    display:grid;
+    grid-template-columns:minmax(0,1fr) minmax(0,1.6fr) minmax(0,1fr);
+    gap:6px;
+    width:100%;
+    max-width:460px;
+    margin:4px auto;
+}
+.block-controls button {min-width:0;min-height:42px;padding:5px 2px}
+#next-block {font-weight:bold}
 #message {font-size:13px;margin:4px 0;min-height:2.5em;text-align:center;color:#ffda79}
-.buttons {display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:6px}
+.buttons {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin-bottom:6px}
 button {font:inherit;min-height:42px;border:1px solid #888;border-radius:8px;background:#dedede;color:#171717;padding:5px;cursor:pointer;touch-action:manipulation}
 button.primary {background:#2879b5;color:#fff;border-color:#71b3dd}
 button:disabled {background:#444;color:#aaa;border-color:#666;cursor:default}
+button.home-button {
+    grid-column:1 / -1;
+    background-color:#367749;
+    color:white;
+    padding:10px 8px;
+    border:0;
+    border-radius:8px;
+}
 dialog {width:min(94vw,440px);max-height:85vh;border:1px solid #bbb;border-radius:12px;background:#f3f3f3;color:#222;padding:18px}
 dialog::backdrop {background:#0009}
 dialog h2 {margin:0 0 12px;font-size:20px}
@@ -31,11 +80,72 @@ dialog label {display:block;margin:12px 0}
 dialog input[type=number] {font:inherit;width:90px}
 .dialog-buttons {display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
 .dialog-buttons button {min-width:90px}
-@media (max-width:380px){main{padding:6px 8px 12px} .status strong{font-size:18px} button{font-size:14px}}
+
+/* 小さいスマホ縦画面 */
+@media (max-width:380px){
+    main {padding-left:max(8px, env(safe-area-inset-left));
+          padding-right:max(8px, env(safe-area-inset-right))}
+    .status strong {font-size:18px}
+    button {font-size:14px}
+}
+
+/* パソコン・スマホ横向き：左にボード、右に情報と操作ボタン */
+@media (min-width:900px), (orientation:landscape) and (min-width:480px) {
+    main {
+        max-width:1100px;
+        grid-template-columns:minmax(0,1fr) clamp(200px,34vw,320px);
+        grid-template-areas:"board info" "board buttons" "board .";
+        grid-template-rows:auto auto 1fr;
+        column-gap:16px;
+        align-items:start;
+    }
+    #board-stack {
+        /* 盤面・候補canvasの合計高さ＋ボタンを画面内に収める */
+        width:min(100%,600px,max(1px,calc((100vh - 130px) * var(--canvas-ratio))));
+        width:min(100%,600px,max(1px,calc((100dvh - 130px - env(safe-area-inset-top) - env(safe-area-inset-bottom)) * var(--canvas-ratio))));
+        max-width:600px;
+    }
+    .buttons {
+        grid-template-columns:repeat(2,minmax(0,1fr));
+        margin-top:10px;
+    }
+    .buttons .home-button {
+        grid-column:1 / -1;
+        padding:6px 4px;
+    }
+    .status strong {font-size:clamp(13px,2vw,20px)}
+}
+
+/* スマホ横向きなど、高さの短い画面 */
+@media (orientation:landscape) and (min-width:480px) and (max-height:500px) {
+    main {
+        padding-top:max(4px, env(safe-area-inset-top));
+        padding-bottom:max(4px, env(safe-area-inset-bottom));
+        padding-left:max(6px, env(safe-area-inset-left));
+        padding-right:max(6px, env(safe-area-inset-right));
+        column-gap:8px;
+    }
+    #board-stack {
+        width:min(100%,600px,max(1px,calc((100vh - 90px) * var(--canvas-ratio))));
+        width:min(100%,600px,max(1px,calc((100dvh - 90px - env(safe-area-inset-top) - env(safe-area-inset-bottom)) * var(--canvas-ratio))));
+    }
+    .block-controls {gap:3px;margin:3px auto}
+    .block-controls button {min-height:36px;font-size:13px;padding:4px 1px;line-height:1.25}
+    h1 {font-size:17px;margin-bottom:4px}
+    .status {gap:3px}
+    .status div {padding:3px 1px}
+    .status span {font-size:11px}
+    .status strong {font-size:clamp(12px,2.15vw,18px)}
+    #problem-name {font-size:12px;margin:4px 0}
+    #message {font-size:12px;margin:2px 0;min-height:2em}
+    .buttons {gap:4px;margin-top:4px;margin-bottom:0}
+    .buttons button {min-height:36px;font-size:13px;padding:4px 2px;line-height:1.25}
+}
 </style>
 </head>
 <body>
 <main>
+<div class="game-info">
 <h1>LINE_REMOVE</h1>
 <div class="status">
 <div><span>残り時間</span><strong id="time">--:--</strong></div>
@@ -43,24 +153,25 @@ dialog input[type=number] {font:inherit;width:90px}
 <div><span>消去数</span><strong id="score">0</strong></div>
 </div>
 <div id="problem-name">読み込み中…</div>
-<canvas id="board" width="600" height="660" aria-label="盤面と候補ブロック"></canvas>
-<div id="message" role="status">ゲームを読み込んでいます。</div>
-<div class="buttons">
+</div>
+<div class="board-panel">
+<div id="board-stack">
+<canvas id="board" width="600" height="585" aria-label="盤面"></canvas>
+<div class="block-controls">
 <button id="rotate" disabled>回転 ↻</button>
-<button id="flip" disabled>反転 ↔</button>
 <button id="next-block" class="primary" disabled>次の候補</button>
+<button id="flip" disabled>反転 ↔</button>
+</div>
+<canvas id="rack" width="600" height="144" aria-label="ブロック置き場"></canvas>
+</div>
+<div id="message" role="status">ゲームを読み込んでいます。</div>
+</div>
+<div class="buttons">
 <button id="problems" disabled>もんだい</button>
 <button id="conditions" disabled>条件変更</button>
 <button id="replay" disabled>再スタート</button>
 <button id="guide">遊び方</button>
-<button onclick="location.href='https://www.hyakusyouen.com/２dゲーム紹介/web版ゲーム/'"
-        style="background-color:#367749;
-               color:white;
-               padding:10px 18px;
-               border:0;
-               border-radius:8px;">
-    ホームページへ戻る
-</button>
+<button class="home-button" onclick="location.href='https://www.hyakusyouen.com/２dゲーム紹介/web版ゲーム/'">ホームページへ戻る</button>
 </div>
 </main>
 <dialog id="problem-dialog">
