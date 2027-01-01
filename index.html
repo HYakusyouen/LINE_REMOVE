@@ -206,6 +206,115 @@ dialog input[type=number] {font:inherit;width:90px}
 <p id="result-text"></p>
 <div class="dialog-buttons"><button id="result-close">閉じる</button><button id="result-replay" class="primary">もう一度プレイ</button></div>
 </dialog>
-<script type="py" src="./main.py?v=20270101-touch2"></script>
+<script>
+// iPhoneではcanvasごとのTouchEventではなく、documentで全タッチを受け取る。
+// Pythonにはイベントオブジェクトではなく、座標と識別番号だけを送る。
+window.lineRemoveInstallIPhoneInput = function (dispatch) {
+    const board = document.getElementById("board");
+    const rack = document.getElementById("rack");
+    if (!board || !rack) return false;
+    const options = {capture:true, passive:false};
+    let active = null;
+
+    function locate(x, y) {
+        for (const [area, surface] of [["board", board], ["rack", rack]]) {
+            const rect = surface.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0 &&
+                x >= rect.left && x < rect.right &&
+                y >= rect.top && y < rect.bottom) {
+                return [area, (x-rect.left)*surface.width/rect.width,
+                              (y-rect.top)*surface.height/rect.height];
+            }
+        }
+        return ["outside", -1, -1];
+    }
+    function touchPosition(touch, expected) {
+        let point=locate(touch.clientX,touch.clientY);
+        // Safariのスクロール・表示領域の変化で座標がずれた場合の予備計算。
+        if (point[0] === "outside" || (expected && point[0] !== expected)) {
+            const alternate=locate(touch.pageX-window.scrollX,touch.pageY-window.scrollY);
+            if (expected ? alternate[0]===expected : alternate[0]!=="outside") point=alternate;
+        }
+        return point;
+    }
+    function stopDefault(event) {
+        if (event.cancelable) event.preventDefault();
+    }
+    function reset() {
+        active=null;
+        dispatch("cancel",0,"outside",-1,-1);
+    }
+    function findTouch(list,id) {
+        for (let i=0;i<list.length;i++) {
+            const t=list.item(i);
+            if (t.identifier===id) return t;
+        }
+        return null;
+    }
+    document.addEventListener("touchstart", function (event) {
+        // 新しい1本指のタッチでは以前のドラッグ状態を必ず解除。
+        if (event.touches.length === 1) reset();
+        if (active !== null || event.changedTouches.length === 0) return;
+        if (document.querySelector("dialog[open]")) return;
+        const t=event.changedTouches.item(0);
+        // 通常のHTMLボタンをタッチした場合はブラウザに任せる。
+        if (event.target.closest && event.target.closest("button,dialog")) return;
+        const hit=document.elementFromPoint(t.clientX,t.clientY);
+        const expected=(event.target===board || hit===board)?"board":
+                       (event.target===rack || hit===rack)?"rack":null;
+        if (!expected) return;
+        const point=touchPosition(t,expected);
+        if (point[0]!==expected) return;
+        active=t.identifier;
+        stopDefault(event);
+        try {
+            dispatch("start",active,...point);
+        } catch (err) {
+            reset();
+            console.error("LINE_REMOVE touchstart",err);
+        }
+    }, options);
+    document.addEventListener("touchmove", function (event) {
+        if (active===null) return;
+        const t=findTouch(event.changedTouches,active);
+        if (!t) return;
+        stopDefault(event);
+        dispatch("move",active,...touchPosition(t,null));
+    }, options);
+    document.addEventListener("touchend", function (event) {
+        if (active===null) return;
+        const t=findTouch(event.changedTouches,active);
+        if (!t) {
+            if (event.touches.length===0) reset();
+            return;
+        }
+        const id=active;
+        active=null; // Python側で例外が出ても次のタッチを妨げない
+        stopDefault(event);
+        try {
+            dispatch("end",id,...touchPosition(t,null));
+        } finally {
+            dispatch("cancel",0,"outside",-1,-1);
+        }
+    }, options);
+    document.addEventListener("touchcancel", function (event) {
+        if (active!==null && (findTouch(event.changedTouches,active) || !event.touches.length)) reset();
+    }, options);
+
+    // タッチ終了の代わりに互換clickだけ届いたときの選択用予備経路。
+    rack.addEventListener("click", function (event) {
+        if (document.querySelector("dialog[open]")) return;
+        const point=locate(event.clientX,event.clientY);
+        if (point[0]==="rack") dispatch("rack-click",0,...point);
+    });
+    window.addEventListener("blur",reset);
+    window.addEventListener("orientationchange",reset);
+    document.addEventListener("visibilitychange",function(){
+        if (document.hidden) reset();
+    });
+    return true;
+};
+</script>
+<script type="py" src="./main.py?v=20270101-iphone3"></script>
 </body>
 </html>

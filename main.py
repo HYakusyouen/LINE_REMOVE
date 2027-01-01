@@ -248,6 +248,8 @@ def browser_main():
     bx = by = step = size = 0
     slot_y = 0
     slots = []
+    last_canvas_ratio = None
+    iphone_input = False
 
     # スマホではTouchEventが利用できる場合、タッチを専用処理する。
     # それ以外の環境では従来通りPointerEventを使う。
@@ -300,7 +302,7 @@ def browser_main():
             return None
 
     def render():
-        nonlocal bx,by,step,size,slot_y,slots,ctx
+        nonlocal bx,by,step,size,slot_y,slots,ctx,last_canvas_ratio
         if game is None:
             return
         # 両canvasの論理幅は600。横向きでは合計の高さを基に
@@ -316,9 +318,11 @@ def browser_main():
             canvas.height = height
         if rack.height != rack_height:
             rack.height = rack_height
-        el("board-stack").style.setProperty(
-            "--canvas-ratio", str(600/(height+rack_height))
-        )
+        ratio = 600/(height+rack_height)
+        # 同じ値を描画のたびにCSSへ書かない。iPhoneでの再レイアウトを減らす。
+        if ratio != last_canvas_ratio:
+            el("board-stack").style.setProperty("--canvas-ratio", str(ratio))
+            last_canvas_ratio = ratio
 
         ctx = board_ctx
         rect(0,0,600,height,"#303030")
@@ -593,6 +597,10 @@ def browser_main():
     def xy(e):
         """現在のポインター位置を、重なっているcanvasの論理座標に変換。
         候補canvasでつかんだ後も盤面上の座標を正しく取得する。"""
+        # iPhone専用処理ではJavaScript側で座標変換済み。
+        logical = getattr(e,"logical",None)
+        if logical is not None:
+            return logical
         for area,surface in (("board",canvas),("rack",rack)):
             r=surface.getBoundingClientRect()
             if (r.width > 0 and r.height > 0
@@ -630,6 +638,7 @@ def browser_main():
         if hit:
             selected,anchor=hit
             pointer=(e.pointerId,x,y,True)
+            message(f"候補 {selected+1} を選択しました")
         elif area == "board" and selected is not None and cell_at(x,y) is not None:
             pointer=(e.pointerId,x,y,False)
             gx,gy=cell_at(x,y)
@@ -666,16 +675,19 @@ def browser_main():
         area,x,y=xy(e)
         cell=cell_at(x,y) if area == "board" else None
         pointer=preview=None
-        if cell is not None and selected is not None and not game.over:
+        if (cell is not None and selected is not None
+                and not game.over and not loading and animation is None):
             gx,gy=cell[0]-anchor[0],cell[1]-anchor[1]
             if game.can_place(game.hand[selected],gx,gy):
                 index=selected
                 selected=None
                 begin_placement(index,gx,gy)
+                # begin_placement内で描画済み。二度描画しない。
+                return
             else:
                 message("ここには配置できません")
         elif selected is not None:
-            message("盤面にドラッグするか、配置場所をタップしてください")
+            message(f"候補 {selected+1} を選択しました。盤面をタップしてください")
         render()
 
     def cancel(e):
@@ -700,7 +712,8 @@ def browser_main():
 
     def accept_pointer(e):
         # 同じタッチをPointerEventとTouchEventで二重処理しない。
-        return not (native_touch and getattr(e,"pointerType","mouse") == "touch")
+        return not ((native_touch or iphone_input)
+                    and getattr(e,"pointerType","mouse") == "touch")
 
     def pointer_down(e):
         if accept_pointer(e):
@@ -759,6 +772,66 @@ def browser_main():
     def touch_cancel(e):
         route_touch(e, cancel)
 
+    # =========================
+    # iPhone：JavaScriptで全画面のタッチを受信する専用処理
+    # =========================
+    def iphone_gesture(action, ident, area, x, y):
+        nonlocal selected,anchor,pointer,preview
+        action,area = str(action),str(area)
+        if action == "cancel":
+            release_input()
+            return
+
+        if game is None or game.over or loading or animation is not None:
+            release_input()
+            return
+
+        ev = SimpleNamespace(
+            pointerId=("iphone",int(ident)),
+            logical=(area,float(x),float(y)),
+            clientX=0,clientY=0,pointerType="touch",button=0,
+            native_touch=True,preventDefault=lambda:None
+        )
+
+        if action == "start":
+            # 毎回独立したタッチとして開始。前回の入力を必ず解除。
+            release_input()
+            down(ev)
+        elif action == "move":
+            move(ev)
+        elif action == "end":
+            try:
+                if pointer is not None and pointer[0] == ev.pointerId:
+                    up(ev)
+                elif area == "rack":
+                    # Safariでpointer状態だけ失われた場合でも、
+                    # 候補のタップは座標から直接選択する。
+                    hit=pick(float(x),float(y))
+                    if hit:
+                        selected,anchor=hit
+                        message(f"候補 {selected+1} を選択しました。盤面をタップしてください")
+                        render()
+            finally:
+                release_input()
+        elif action == "rack-click" and area == "rack":
+            # Safariの互換clickだけ届いた場合にも、候補を選べる。
+            release_input()
+            hit=pick(float(x),float(y))
+            if hit:
+                selected,anchor=hit
+                message(f"候補 {selected+1} を選択しました。盤面をタップしてください")
+                render()
+
+    # iPhoneだけ専用ブリッジを使う。正常なPC・タブレットは従来方式。
+    try:
+        agent=str(window.navigator.userAgent)
+        if "iPhone" in agent or "iPod" in agent:
+            proxy=create_proxy(iphone_gesture)
+            proxies.append(proxy)
+            iphone_input=bool(window.lineRemoveInstallIPhoneInput(proxy))
+    except Exception:
+        iphone_input=False
+
     def transform(rotate):
         nonlocal anchor
         if (game is not None and not game.over and not loading
@@ -809,7 +882,7 @@ def browser_main():
         bind(surface,"pointerdown",pointer_down)
         bind(surface,"lostpointercapture",pointer_cancel)
         bind(surface,"contextmenu",lambda e:e.preventDefault())
-        if native_touch:
+        if native_touch and not iphone_input:
             # スクロールや互換マウスイベントを発生させず直接処理する。
             bind(surface,"touchstart",touch_start,nonpassive=True)
             bind(surface,"touchmove",touch_move,nonpassive=True)
