@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>LINE_REMOVE WEB</title>
+<script type="module" src="https://pyscript.net/releases/2025.8.1/core.js"></script>
+<style>
+* {box-sizing:border-box}
+body {margin:0;background:#303030;color:#fff;font-family:Meiryo,"Hiragino Sans",sans-serif}
+main {max-width:600px;margin:auto;padding:10px 12px 18px}
+h1 {font-size:21px;margin:0 0 6px;text-align:center;letter-spacing:.03em}
+.status {display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px;text-align:center}
+.status div {background:#414141;border-radius:8px;padding:5px 2px;min-width:0}
+.status span {display:block;font-size:12px;color:#ddd}
+.status strong {font-size:20px;font-variant-numeric:tabular-nums}
+#best {color:#ffdc50}
+#problem-name {font-size:14px;overflow-wrap:anywhere;margin:7px 0 3px;text-align:center}
+#board {display:block;width:100%;height:auto;touch-action:none;user-select:none;-webkit-user-select:none}
+#message {font-size:13px;margin:4px 0;min-height:2.5em;text-align:center;color:#ffda79}
+.buttons {display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:6px}
+button {font:inherit;min-height:42px;border:1px solid #888;border-radius:8px;background:#dedede;color:#171717;padding:5px;cursor:pointer;touch-action:manipulation}
+button.primary {background:#2879b5;color:#fff;border-color:#71b3dd}
+button:disabled {background:#444;color:#aaa;border-color:#666;cursor:default}
+dialog {width:min(94vw,440px);max-height:85vh;border:1px solid #bbb;border-radius:12px;background:#f3f3f3;color:#222;padding:18px}
+dialog::backdrop {background:#0009}
+dialog h2 {margin:0 0 12px;font-size:20px}
+dialog p,dialog li {font-size:15px;line-height:1.6}
+dialog select {width:100%;min-height:44px;font:inherit}
+dialog label {display:block;margin:12px 0}
+dialog input[type=number] {font:inherit;width:90px}
+.dialog-buttons {display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
+.dialog-buttons button {min-width:90px}
+@media (max-width:380px){main{padding:6px 8px 12px} .status strong{font-size:18px} button{font-size:14px}}
+</style>
+</head>
+<body>
+<main>
+<h1>LINE_REMOVE</h1>
+<div class="status">
+<div><span>残り時間</span><strong id="time">--:--</strong></div>
+<div><span>自己ベスト</span><strong id="best">--:--</strong></div>
+<div><span>消去数</span><strong id="score">0</strong></div>
+</div>
+<div id="problem-name">読み込み中…</div>
+<canvas id="board" width="600" height="660" aria-label="盤面と候補ブロック"></canvas>
+<div id="message" role="status">ゲームを読み込んでいます。</div>
+<div class="buttons">
+<button id="rotate" disabled>回転 ↻</button>
+<button id="flip" disabled>反転 ↔</button>
+<button id="next-block" class="primary" disabled>次の候補</button>
+<button id="problems" disabled>もんだい</button>
+<button id="conditions" disabled>条件変更</button>
+<button id="replay" disabled>再スタート</button>
+<button id="guide">遊び方</button>
+</div>
+</main>
+<dialog id="problem-dialog">
+<h2>問題選択</h2>
+<select id="problem-list" size="5" aria-label="問題一覧"></select>
+<div class="dialog-buttons"><button id="problem-cancel">キャンセル</button><button id="problem-ok" class="primary">決定</button></div>
+</dialog>
+<dialog id="condition-dialog">
+<h2>条件変更</h2>
+<label><input id="rotate-setting" type="checkbox"> 回転あり</label>
+<label><input id="flip-setting" type="checkbox"> 反転あり</label>
+<label>制限時間：<input id="limit-setting" type="number" min="30" step="30" value="120"> 秒</label>
+<p>条件を変更すると同じ問題を初めからプレイします。</p>
+<div class="dialog-buttons"><button id="condition-cancel">キャンセル</button><button id="condition-ok" class="primary">決定</button></div>
+</dialog>
+<dialog id="guide-dialog">
+<h2>遊び方</h2>
+<ul>
+<li>制限時間内に盤面のブロックをすべて消去します。</li>
+<li>候補ブロックを盤面へドラッグするか、候補を選んで盤面をタップします。</li>
+<li>選択したブロックは、条件により回転・反転ボタンで向きを変えられます。</li>
+<li>置きたい形がない場合は「次の候補」を押します。</li>
+<li>横１行・縦１列が埋まると消去され、上のピースは下へ、右のピースは左へ移動します。途中の空白は残ります。</li>
+<li>消去すると上側・右側の空白が封鎖されます。最低３行・３列は残ります。</li>
+<li>最初の配置でタイマーが始まります。自己ベストは問題・制限時間・回転・反転の条件別に、このブラウザへ保存します。</li>
+</ul>
+<div class="dialog-buttons"><button id="guide-close" class="primary">閉じる</button></div>
+</dialog>
+<dialog id="result-dialog">
+<h2 id="result-title"></h2>
+<p id="result-text"></p>
+<div class="dialog-buttons"><button id="result-close">閉じる</button><button id="result-replay" class="primary">もう一度プレイ</button></div>
+</dialog>
+<script type="py" src="./main.py"></script>
+</body>
+</html>

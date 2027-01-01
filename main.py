@@ -1,0 +1,553 @@
+"""LINE_REMOVE WEB: Pygame版のルールを移植したブラウザ版。"""
+import json
+import random
+import copy
+import math
+
+BLOCK_COLORS = [
+    (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0),
+    (255, 128, 0), (255, 0, 255), (0, 255, 255), (180, 180, 180), (0, 180, 0)
+]
+HAND_COUNT = 4
+
+
+def occupied(cells):
+    """ブロックの実際に埋まっている部分を返す。"""
+    return [(x, y) for y, row in enumerate(cells)
+            for x, value in enumerate(row) if value == 1]
+
+
+def valid_block(block):
+    cells = block["cells"]
+    color = int(block["color"])
+    if not cells or not cells[0] or not 0 <= color < len(BLOCK_COLORS):
+        raise ValueError("ブロックの形・色が不正です")
+    if any(len(row) != len(cells[0]) for row in cells) or not occupied(cells):
+        raise ValueError("ブロックの形が不正です")
+    return {"cells": copy.deepcopy(cells), "color": color}
+
+
+class Game:
+    """盤面・候補・消去ルール（ブラウザを使用しないため単体テスト可能）。"""
+    def __init__(self, data, library, conditions=None):
+        self.cols, self.rows = int(data["cols"]), int(data["rows"])
+        if self.cols < 1 or self.rows < 1:
+            raise ValueError("盤面サイズが不正です")
+        self.board = [[None] * self.cols for _ in range(self.rows)]
+        self.cell_color = tuple(data.get("cell_color", (220,220,220)))
+        self.grid_color = tuple(data.get("grid_color", (100,100,100)))
+        self.grid_width = max(0, int(data.get("grid_width", 1)))
+        self.space_ratio = max(0, min(.2, int(data.get("space", 2)) / max(1, int(data.get("cell", 80)))))
+        for source in data.get("placed_blocks", []):
+            block = valid_block(source)
+            for x, y in occupied(block["cells"]):
+                gx, gy = int(source["x"]) + x, int(source["y"]) + y
+                if not (0 <= gx < self.cols and 0 <= gy < self.rows):
+                    raise ValueError("初期ブロックが盤外です")
+                if self.board[gy][gx] is not None:
+                    raise ValueError("初期ブロックが重なっています")
+                self.board[gy][gx] = block["color"]
+        if not isinstance(library, list) or not library:
+            raise ValueError("block.json に候補ブロックがありません")
+        self.library = [valid_block(b) for b in library]
+        self.rotate = bool(data.get("rotate_enabled", data.get("rotate_allowed", False)))
+        self.flip = bool(data.get("flip_enabled", data.get("flip_allowed", False)))
+        self.limit = int(data.get("time_limit", 120))
+        if conditions is not None:
+            self.rotate, self.flip, self.limit = conditions
+        if self.limit <= 0:
+            raise ValueError("制限時間が不正です")
+        self.inactive_top = self.inactive_right = self.score = 0
+        self.order = []
+        self.hand = []
+        self.fill_hand()
+        self.over = self.clear = False
+
+    def next_block(self):
+        if not self.order:
+            self.order = list(range(len(self.library)))
+            random.shuffle(self.order)
+        return copy.deepcopy(self.library[self.order.pop()])
+
+    def fill_hand(self):
+        self.hand = [self.next_block() for _ in range(HAND_COUNT)]
+
+    def can_place(self, block, gx, gy):
+        for x, y in occupied(block["cells"]):
+            nx, ny = gx + x, gy + y
+            if not (0 <= nx < self.cols - self.inactive_right and
+                    self.inactive_top <= ny < self.rows):
+                return False
+            if self.board[ny][nx] is not None:
+                return False
+        return True
+
+    def shift(self, rows, cols):
+        """消えた行より上を下へ、消えた列より右を左へ。空白は維持。"""
+        new = [[None] * self.cols for _ in range(self.rows)]
+        for y in range(self.rows):
+            for x in range(self.cols):
+                if self.board[y][x] is not None:
+                    ny = y + sum(r > y for r in rows)
+                    nx = x - sum(c < x for c in cols)
+                    new[ny][nx] = self.board[y][x]
+        self.board = new
+        first = next((y for y, row in enumerate(new)
+                      if any(p is not None for p in row)), self.rows)
+        last = max((x for row in new for x, p in enumerate(row) if p is not None),
+                   default=-1)
+        self.inactive_top = min(self.inactive_top + len(rows), max(0, self.rows-3), first)
+        self.inactive_right = min(self.inactive_right + len(cols), max(0, self.cols-3),
+                                  self.cols-1-last)
+
+    def remove_lines(self):
+        total = chains = 0
+        while True:
+            ac = self.cols - self.inactive_right
+            rows = [y for y in range(self.inactive_top, self.rows)
+                    if all(self.board[y][x] is not None for x in range(ac))]
+            cols = [x for x in range(ac)
+                    if all(self.board[y][x] is not None
+                           for y in range(self.inactive_top, self.rows))]
+            if not rows and not cols:
+                break
+            remove = {(x,y) for y in rows for x in range(ac)}
+            remove |= {(x,y) for x in cols for y in range(self.inactive_top,self.rows)}
+            for x,y in remove:
+                self.board[y][x] = None
+            total += len(remove)
+            chains += 1
+            self.shift(rows, cols)
+        self.score += total
+        if total and all(p is None for row in self.board for p in row):
+            self.clear = self.over = True
+        return total, chains
+
+    def place(self, index, gx, gy):
+        if self.over or not self.can_place(self.hand[index], gx, gy):
+            return None
+        block = self.hand[index]
+        for x,y in occupied(block["cells"]):
+            self.board[gy+y][gx+x] = block["color"]
+        self.hand[index] = self.next_block()
+        return self.remove_lines()
+
+    def transform(self, index, rotate):
+        block = self.hand[index]
+        cells = block["cells"]
+        if rotate and self.rotate:
+            block["cells"] = [list(row) for row in zip(*cells[::-1])]
+            return True
+        if not rotate and self.flip:
+            block["cells"] = [row[::-1] for row in cells]
+            return True
+        return False
+
+
+def format_time(ms):
+    if ms is None:
+        return "--:--"
+    cs = max(0, int(ms)) // 10
+    return f"{cs//6000:02d}:{cs//100%60:02d}.{cs%100:02d}"
+
+
+# ブラウザ版の表示・イベント管理
+def browser_main():
+    import asyncio
+    from js import document, window, fetch, performance
+    from pyodide.ffi import create_proxy
+    from urllib.parse import quote
+
+    def el(id):
+        return document.getElementById(id)
+
+    canvas = el("board")
+    ctx = canvas.getContext("2d")
+    proxies = []
+    game = None
+    library = None
+    maps = []
+    data = None
+    filename = ""
+    selected = None
+    anchor = (0,0)
+    pointer = None
+    preview = None
+    start = None
+    pause_start = None
+    best = None
+    loading = False
+    bx = by = step = size = 0
+    slot_y = 0
+    slots = []
+
+    def bind(element, event, callback):
+        proxy = create_proxy(callback)
+        proxies.append(proxy)
+        element.addEventListener(event, proxy)
+
+    def message(value):
+        el("message").textContent = value
+
+    def rgb(color):
+        return f"rgb({color[0]},{color[1]},{color[2]})"
+
+    def rect(x,y,w,h,color):
+        ctx.fillStyle = color
+        ctx.fillRect(x,y,w,h)
+
+    def block_cell(x,y,s,color):
+        base = BLOCK_COLORS[color]
+        rect(x,y,s,s,rgb(base))
+        edge = max(1,s*.12)
+        rect(x,y,s,edge,rgb(tuple(min(255,c+70) for c in base)))
+        rect(x,y,edge,s,rgb(tuple(min(255,c+70) for c in base)))
+        rect(x+s-edge,y,edge,s,rgb(tuple(int(c*.6) for c in base)))
+        rect(x,y+s-edge,s,edge,rgb(tuple(int(c*.3) for c in base)))
+        ctx.strokeStyle = "#252525"
+        ctx.lineWidth = 0.8
+        ctx.strokeRect(x,y,s,s)
+
+    def record_key():
+        return f"LINE_REMOVE_WEB:{filename}:t{game.limit}:r{int(game.rotate)}:f{int(game.flip)}"
+
+    def read_best():
+        try:
+            val = window.localStorage.getItem(record_key())
+            return int(val) if val is not None else None
+        except Exception:
+            return None
+
+    def render():
+        nonlocal bx,by,step,size,slot_y,slots
+        if game is None:
+            return
+        # 盤面が画面幅いっぱいになるように自動計算（縦長盤面は高さも制限）。
+        step = min(580/game.cols, 650/game.rows)
+        size = step/(1+game.space_ratio)
+        bx = (600-step*game.cols)/2
+        by = 5
+        slot_y = by+step*game.rows+18
+        height = math.ceil(slot_y+126)
+        if canvas.height != height:
+            canvas.height = height
+        rect(0,0,600,height,"#303030")
+        for y,row in enumerate(game.board):
+            for x,p in enumerate(row):
+                px,py = bx+x*step,by+y*step
+                inactive = y < game.inactive_top or x >= game.cols-game.inactive_right
+                rect(px,py,size,size,"#283c64" if inactive else rgb(game.cell_color))
+                if game.grid_width:
+                    ctx.strokeStyle = rgb(game.grid_color)
+                    ctx.lineWidth = min(size/4,game.grid_width)
+                    ctx.strokeRect(px,py,size,size)
+                if p is not None:
+                    block_cell(px,py,size,p)
+        # 選んだブロックの配置プレビュー
+        if preview is not None and selected is not None:
+            gx,gy = preview
+            block = game.hand[selected]
+            ok = game.can_place(block,gx,gy)
+            ctx.globalAlpha = .62
+            for x,y in occupied(block["cells"]):
+                if 0<=gx+x<game.cols and 0<=gy+y<game.rows:
+                    px,py = bx+(gx+x)*step,by+(gy+y)*step
+                    rect(px,py,size,size,"#50ff88" if ok else "#ff4242")
+                    ctx.strokeStyle = "#fff"
+                    ctx.lineWidth = 2
+                    ctx.strokeRect(px,py,size,size)
+            ctx.globalAlpha = 1
+        ctx.font = "17px sans-serif"
+        ctx.fillStyle = "#fff"
+        ctx.fillText("ブロック置き場", 8, slot_y+1)
+        slots = []
+        for i,block in enumerate(game.hand):
+            x = 5+i*150
+            y = slot_y+9
+            rect(x,y,140,110,"#535353" if i==selected else "#414141")
+            if i==selected:
+                ctx.strokeStyle="#ffda50"
+                ctx.lineWidth=3
+                ctx.strokeRect(x+1,y+1,138,108)
+            cells=block["cells"]
+            s=min(28,126/len(cells[0]),94/len(cells))
+            ox=x+(140-len(cells[0])*s)/2
+            oy=y+(110-len(cells)*s)/2
+            for cx,cy in occupied(cells):
+                block_cell(ox+cx*s,oy+cy*s,s,block["color"])
+            slots.append((x,y,ox,oy,s))
+        el("score").textContent = str(game.score)
+        el("best").textContent = format_time(best)
+        el("problem-name").textContent = filename.removesuffix(".json")
+        el("rotate").disabled = game.over or selected is None or not game.rotate or loading
+        el("flip").disabled = game.over or selected is None or not game.flip or loading
+        el("next-block").disabled = game.over or loading
+        for id in ("problems","conditions","replay"):
+            el(id).disabled = loading
+
+    def clock():
+        now = pause_start if pause_start is not None else float(performance.now())
+        return max(0, now-start) if start is not None else 0
+
+    def tick():
+        if game is None:
+            return
+        if game.over:
+            return
+        remaining = max(0, game.limit-math.floor(clock()/1000))
+        el("time").textContent = f"{remaining//60:02d}:{remaining%60:02d}"
+        el("time").style.color = "#ff5050" if remaining<=30 else "#fff"
+        if remaining==0:
+            game.over = True
+            finish(False)
+
+    def open_dialog(id):
+        nonlocal pause_start,pointer,preview
+        if pause_start is None:
+            pause_start = float(performance.now())
+        pointer = preview = None
+        render()
+        el(id).showModal()
+
+    def close_dialog(id):
+        nonlocal start,pause_start
+        el(id).close()
+        if pause_start is not None and start is not None:
+            start += float(performance.now())-pause_start
+        pause_start = None
+
+    def finish(clear):
+        nonlocal best,selected,pointer,preview
+        selected=pointer=preview=None
+        if clear:
+            elapsed = max(1,int(clock()))
+            new_best = best is None or elapsed<best
+            detail = f"所要時間：{format_time(elapsed)}"
+            if new_best:
+                try:
+                    window.localStorage.setItem(record_key(),str(elapsed))
+                    best = elapsed
+                    detail += "　自己ベスト更新！"
+                except Exception:
+                    detail += "　記録を保存できませんでした。"
+            el("result-title").textContent = "クリア！"
+            el("result-text").textContent = detail
+            message("全ブロック消去！")
+        else:
+            el("result-title").textContent = "タイムアップ！"
+            el("result-text").textContent = "もう一度挑戦してください。"
+            message("制限時間終了")
+        render()
+        open_dialog("result-dialog")
+
+    def reset(new_data, name, conditions=None):
+        nonlocal game,data,filename,start,pause_start,best,selected,pointer,preview
+        new_game=Game(new_data,library,conditions)
+        game,data,filename=new_game,new_data,name
+        start=pause_start=selected=pointer=preview=None
+        best=read_best()
+        tick()
+        render()
+        message("候補をドラッグ、または選択して盤面をタップ")
+
+    async def load_json(path):
+        response=await fetch(path)
+        if not response.ok:
+            raise ValueError(f"{path} を読み込めません (HTTP {response.status})")
+        return json.loads(str(await response.text()))
+
+    async def load_problem(name):
+        nonlocal loading
+        loading=True
+        render()
+        el("problem-ok").disabled=True
+        el("problem-cancel").disabled=True
+        try:
+            if name not in maps:
+                raise ValueError("問題を選択してください")
+            info=await load_json("maps/"+quote(name,safe=""))
+            reset(info,name)
+            if el("problem-dialog").open:
+                close_dialog("problem-dialog")
+        except Exception as err:
+            message(f"問題読込エラー：{err}")
+        finally:
+            loading=False
+            render()
+            el("problem-ok").disabled=False
+            el("problem-cancel").disabled=False
+
+    async def initialize():
+        nonlocal library,maps
+        try:
+            library=await load_json("blocks/block.json")
+            maps=await load_json("map_list.json")
+            if not isinstance(maps,list) or not maps:
+                raise ValueError("map_list.json に問題がありません")
+            for name in maps:
+                option=document.createElement("option")
+                option.value=name
+                option.textContent=name.removesuffix(".json")
+                el("problem-list").appendChild(option)
+            el("problem-list").selectedIndex=0
+            await load_problem(maps[0])
+        except Exception as err:
+            message(f"読み込みエラー：{err}")
+
+    def xy(e):
+        r=canvas.getBoundingClientRect()
+        return ((e.clientX-r.left)*600/r.width,
+                (e.clientY-r.top)*canvas.height/r.height)
+
+    def cell_at(x,y):
+        gx,gy=math.floor((x-bx)/step),math.floor((y-by)/step)
+        if 0<=gx<game.cols and 0<=gy<game.rows:
+            return gx,gy
+        return None
+
+    def pick(x,y):
+        for i,(sx,sy,ox,oy,s) in enumerate(slots):
+            if sx<=x<sx+140 and sy<=y<sy+110:
+                cells=occupied(game.hand[i]["cells"])
+                a=(math.floor((x-ox)/s),math.floor((y-oy)/s))
+                return i,a if a in cells else cells[0]
+        return None
+
+    def down(e):
+        nonlocal selected,anchor,pointer,preview
+        if game is None or game.over or loading or pointer is not None or e.button!=0:
+            return
+        e.preventDefault()
+        x,y=xy(e)
+        hit=pick(x,y)
+        if hit:
+            selected,anchor=hit
+            pointer=(e.pointerId,x,y,True)
+        elif selected is not None and cell_at(x,y) is not None:
+            pointer=(e.pointerId,x,y,False)
+            gx,gy=cell_at(x,y)
+            preview=(gx-anchor[0],gy-anchor[1])
+        else:
+            return
+        canvas.setPointerCapture(e.pointerId)
+        render()
+
+    def move(e):
+        nonlocal preview
+        if pointer is None or pointer[0]!=e.pointerId:
+            return
+        e.preventDefault()
+        x,y=xy(e)
+        cell=cell_at(x,y)
+        preview=(cell[0]-anchor[0],cell[1]-anchor[1]) if cell else None
+        render()
+
+    def up(e):
+        nonlocal pointer,preview,selected,start
+        if pointer is None or pointer[0]!=e.pointerId:
+            return
+        e.preventDefault()
+        x,y=xy(e)
+        cell=cell_at(x,y)
+        pointer=preview=None
+        if cell is not None and selected is not None and not game.over:
+            gx,gy=cell[0]-anchor[0],cell[1]-anchor[1]
+            if game.can_place(game.hand[selected],gx,gy):
+                # 初回配置がそのままクリアになる場合にも正しい開始時刻を確保。
+                if start is None:
+                    start=float(performance.now())
+                result=game.place(selected,gx,gy)
+                selected=None
+                if result:
+                    count,chains=result
+                    if count:
+                        message(f"{chains}連鎖！ {count}ピース消去！" if chains>=2 else f"{count}ピース消去！")
+                    else:
+                        message("ブロックを配置しました")
+                if game.clear:
+                    finish(True)
+            else:
+                message("ここには配置できません")
+        elif selected is not None:
+            message("盤面にドラッグするか、配置場所をタップしてください")
+        render()
+
+    def cancel(e):
+        nonlocal pointer,preview
+        if pointer is not None and pointer[0]==e.pointerId:
+            pointer=preview=None
+            render()
+
+    def transform(rotate):
+        nonlocal anchor
+        if game is not None and selected is not None and game.transform(selected,rotate):
+            anchor=occupied(game.hand[selected]["cells"])[0]
+            render()
+
+    def next_blocks(e):
+        nonlocal selected,preview
+        if game and not game.over:
+            game.fill_hand()
+            selected=preview=None
+            message("次のブロック候補を表示しました")
+            render()
+
+    def replay(e=None):
+        if game is None:
+            return
+        if el("result-dialog").open:
+            close_dialog("result-dialog")
+        reset(data,filename,(game.rotate,game.flip,game.limit))
+
+    def conditions(e):
+        el("rotate-setting").checked=game.rotate
+        el("flip-setting").checked=game.flip
+        el("limit-setting").value=str(game.limit)
+        open_dialog("condition-dialog")
+
+    def apply_conditions(e):
+        try:
+            limit=int(str(el("limit-setting").value))
+            if limit<30:
+                raise ValueError()
+        except ValueError:
+            window.alert("制限時間は30秒以上の整数を入力してください")
+            return
+        chosen=(bool(el("rotate-setting").checked),bool(el("flip-setting").checked),limit)
+        close_dialog("condition-dialog")
+        reset(data,filename,chosen)
+
+    bind(canvas,"pointerdown",down)
+    bind(canvas,"pointermove",move)
+    bind(canvas,"pointerup",up)
+    bind(canvas,"pointercancel",cancel)
+    bind(canvas,"lostpointercapture",cancel)
+    bind(canvas,"contextmenu",lambda e:e.preventDefault())
+    bind(el("rotate"),"click",lambda e:transform(True))
+    bind(el("flip"),"click",lambda e:transform(False))
+    bind(el("next-block"),"click",next_blocks)
+    bind(el("replay"),"click",replay)
+    bind(el("result-replay"),"click",replay)
+    bind(el("problems"),"click",lambda e:open_dialog("problem-dialog"))
+    bind(el("problem-ok"),"click",lambda e:asyncio.ensure_future(load_problem(str(el("problem-list").value))))
+    bind(el("conditions"),"click",conditions)
+    bind(el("condition-ok"),"click",apply_conditions)
+    bind(el("guide"),"click",lambda e:open_dialog("guide-dialog"))
+    for button,dlg in [("problem-cancel","problem-dialog"),("condition-cancel","condition-dialog"),
+                       ("guide-close","guide-dialog"),("result-close","result-dialog")]:
+        bind(el(button),"click",lambda e,d=dlg:close_dialog(d))
+    # ESCでもタイマーを正しく再開する。
+    for dlg in ("problem-dialog","condition-dialog","guide-dialog","result-dialog"):
+        def escape(e,d=dlg):
+            e.preventDefault()
+            if not loading:
+                close_dialog(d)
+        bind(el(dlg),"cancel",escape)
+    timer=create_proxy(tick)
+    proxies.append(timer)
+    window.setInterval(timer,200)
+    asyncio.ensure_future(initialize())
+
+
+if __name__ == "__main__" or __import__("sys").platform == "emscripten":
+    browser_main()
